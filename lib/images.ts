@@ -33,7 +33,37 @@ export async function processImage(file: File) {
 
 const blobEnabled = () => !!process.env.BLOB_READ_WRITE_TOKEN;
 
+// Supabase Storage via its REST API. The secret key is server-only.
+const sbUrl = () => (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || "").replace(/\/$/, "");
+const sbKey = () => process.env.SUPABASE_SECRET_KEY || "";
+const sbBucket = () => process.env.SUPABASE_BUCKET || "portfolio";
+const supabaseEnabled = () => !!(sbUrl() && sbKey());
+const sbHeaders = () => ({ Authorization: `Bearer ${sbKey()}`, apikey: sbKey() });
+let bucketReady: Promise<void> | undefined;
+
+function ensureBucket() {
+  bucketReady ??= fetch(`${sbUrl()}/storage/v1/bucket`, {
+    method: "POST",
+    headers: { ...sbHeaders(), "content-type": "application/json" },
+    body: JSON.stringify({ id: sbBucket(), name: sbBucket(), public: true }),
+  }).then(() => undefined, () => { bucketReady = undefined; });
+  return bucketReady;
+}
+
+async function supabasePut(buf: Buffer, name: string): Promise<string> {
+  await ensureBucket(); // creating an existing bucket just fails harmlessly
+  const key = `${randomUUID()}-${name}`;
+  const res = await fetch(`${sbUrl()}/storage/v1/object/${sbBucket()}/${key}`, {
+    method: "POST",
+    headers: { ...sbHeaders(), "content-type": "image/webp", "cache-control": "31536000" },
+    body: new Uint8Array(buf),
+  });
+  if (!res.ok) throw new Error(`Supabase upload failed: ${res.status} ${await res.text()}`);
+  return `${sbUrl()}/storage/v1/object/public/${sbBucket()}/${key}`;
+}
+
 export async function storeFile(buf: Buffer, name: string): Promise<string> {
+  if (supabaseEnabled()) return supabasePut(buf, name);
   if (blobEnabled()) {
     const { put } = await import("@vercel/blob");
     const res = await put(`portfolio/${name}`, buf, {
@@ -44,7 +74,9 @@ export async function storeFile(buf: Buffer, name: string): Promise<string> {
     return res.url;
   }
   if (process.env.NODE_ENV === "production") {
-    throw new UploadError("Image storage is not configured (BLOB_READ_WRITE_TOKEN).");
+    throw new UploadError(
+      "Image storage is not configured (set SUPABASE_SECRET_KEY or BLOB_READ_WRITE_TOKEN).",
+    );
   }
   const dir = path.join(process.cwd(), "public", "uploads");
   await mkdir(dir, { recursive: true });
@@ -69,6 +101,14 @@ export async function removeFiles(urls: (string | null | undefined)[]) {
       if (url.startsWith("/uploads/")) {
         const name = path.basename(url);
         await unlink(path.join(process.cwd(), "public", "uploads", name));
+      } else if (supabaseEnabled() && url.startsWith(`${sbUrl()}/storage/`)) {
+        const prefix = `/storage/v1/object/public/${sbBucket()}/`;
+        const key = url.slice(url.indexOf(prefix) + prefix.length);
+        await fetch(`${sbUrl()}/storage/v1/object/${sbBucket()}`, {
+          method: "DELETE",
+          headers: { ...sbHeaders(), "content-type": "application/json" },
+          body: JSON.stringify({ prefixes: [key] }),
+        });
       } else if (blobEnabled()) {
         const { del } = await import("@vercel/blob");
         await del(url);
